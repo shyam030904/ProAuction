@@ -147,6 +147,18 @@ router.post(
   })
 );
 
+// GET /api/auction/audit-log (admin/organizer)
+router.get(
+  '/audit-log',
+  authenticate,
+  authorize('admin'),
+  asyncHandler(async (req, res) => {
+    const tournamentId = await resolveTournamentId(req.query.tournamentId);
+    const logs = await auctionManager.getSession(tournamentId).getAuditLog(50);
+    res.json({ logs });
+  })
+);
+
 // POST /api/auction/reauction-unsold (admin)
 router.post(
   '/reauction-unsold',

@@ -36,6 +36,11 @@ const revertSoldSchema = z.object({
   playerId: z.string().uuid('Valid playerId is required'),
 });
 
+const autoBidSchema = z.object({
+  tournamentId: z.string().uuid('Valid tournamentId is required'),
+  maxAmount: z.coerce.number().positive('Valid maxAmount is required'),
+});
+
 async function resolveUserFromToken(token) {
   // 1. Try app JWT (users or single-use captain invite link)
   try {
@@ -281,7 +286,46 @@ function attachSocketHandlers(io) {
       }
     });
 
-    // 3. Organizer controls (strictly role-checked)
+    // 3. Captain auto-bid controls
+    socket.on('auction:set_auto_bid', async (rawPayload, ack) => {
+      try {
+        const { tournamentId, maxAmount } = autoBidSchema.parse(rawPayload || {});
+        assertJoinedTournament(socket, tournamentId);
+        if (socket.data.role !== 'captain' || !socket.data.teamId) {
+          const err = new Error('Sirf verified team captain auto-bid set kar sakta hai');
+          err.code = 'FORBIDDEN';
+          throw err;
+        }
+        const snapshot = await auctionManager.getSession(tournamentId).setAutoBid({
+          teamId: socket.data.teamId,
+          userId: socket.data.user?.isCaptainLink ? null : socket.data.user?.id || null,
+          maxAmount,
+        });
+        if (typeof ack === 'function') ack({ ok: true, snapshot });
+      } catch (err) {
+        sendSocketError(socket, ack, err);
+      }
+    });
+
+    socket.on('auction:cancel_auto_bid', async (rawPayload, ack) => {
+      try {
+        const { tournamentId } = tournamentOnlySchema.parse(rawPayload || {});
+        assertJoinedTournament(socket, tournamentId);
+        if (socket.data.role !== 'captain' || !socket.data.teamId) {
+          const err = new Error('Sirf verified team captain auto-bid cancel kar sakta hai');
+          err.code = 'FORBIDDEN';
+          throw err;
+        }
+        const snapshot = await auctionManager
+          .getSession(tournamentId)
+          .cancelAutoBid({ teamId: socket.data.teamId });
+        if (typeof ack === 'function') ack({ ok: true, snapshot });
+      } catch (err) {
+        sendSocketError(socket, ack, err);
+      }
+    });
+
+    // 4. Organizer controls (strictly role-checked)
     socket.on('auction:start', async (rawPayload, ack) => {
       try {
         const { tournamentId, orderMode, skipSlideshow } = startSchema.parse(rawPayload || {});
@@ -339,7 +383,11 @@ function attachSocketHandlers(io) {
         const { tournamentId } = tournamentOnlySchema.parse(rawPayload || {});
         assertJoinedTournament(socket, tournamentId);
         assertOrganizer(socket);
-        const snapshot = await auctionManager.getSession(tournamentId).skipPlayer();
+        const actor = {
+          id: socket.data.user?.isCaptainLink ? null : socket.data.user?.id || null,
+          name: socket.data.user?.name || 'Organizer',
+        };
+        const snapshot = await auctionManager.getSession(tournamentId).skipPlayer(actor);
         if (typeof ack === 'function') ack({ ok: true, snapshot });
       } catch (err) {
         sendSocketError(socket, ack, err);
@@ -351,7 +399,11 @@ function attachSocketHandlers(io) {
         const { tournamentId } = tournamentOnlySchema.parse(rawPayload || {});
         assertJoinedTournament(socket, tournamentId);
         assertOrganizer(socket);
-        const snapshot = await auctionManager.getSession(tournamentId).undoLastBid();
+        const actor = {
+          id: socket.data.user?.isCaptainLink ? null : socket.data.user?.id || null,
+          name: socket.data.user?.name || 'Organizer',
+        };
+        const snapshot = await auctionManager.getSession(tournamentId).undoLastBid(actor);
         if (typeof ack === 'function') ack({ ok: true, snapshot });
       } catch (err) {
         sendSocketError(socket, ack, err);
@@ -363,7 +415,11 @@ function attachSocketHandlers(io) {
         const { tournamentId } = tournamentOnlySchema.parse(rawPayload || {});
         assertJoinedTournament(socket, tournamentId);
         assertOrganizer(socket);
-        const snapshot = await auctionManager.getSession(tournamentId).markSold();
+        const actor = {
+          id: socket.data.user?.isCaptainLink ? null : socket.data.user?.id || null,
+          name: socket.data.user?.name || 'Organizer',
+        };
+        const snapshot = await auctionManager.getSession(tournamentId).markSold(actor);
         if (typeof ack === 'function') ack({ ok: true, snapshot });
       } catch (err) {
         sendSocketError(socket, ack, err);
@@ -375,7 +431,11 @@ function attachSocketHandlers(io) {
         const { tournamentId } = tournamentOnlySchema.parse(rawPayload || {});
         assertJoinedTournament(socket, tournamentId);
         assertOrganizer(socket);
-        const snapshot = await auctionManager.getSession(tournamentId).markUnsold();
+        const actor = {
+          id: socket.data.user?.isCaptainLink ? null : socket.data.user?.id || null,
+          name: socket.data.user?.name || 'Organizer',
+        };
+        const snapshot = await auctionManager.getSession(tournamentId).markUnsold(actor);
         if (typeof ack === 'function') ack({ ok: true, snapshot });
       } catch (err) {
         sendSocketError(socket, ack, err);
@@ -387,9 +447,13 @@ function attachSocketHandlers(io) {
         const { tournamentId, playerId } = revertSoldSchema.parse(rawPayload || {});
         assertJoinedTournament(socket, tournamentId);
         assertOrganizer(socket);
+        const actor = {
+          id: socket.data.user?.isCaptainLink ? null : socket.data.user?.id || null,
+          name: socket.data.user?.name || 'Organizer',
+        };
         const snapshot = await auctionManager
           .getSession(tournamentId)
-          .revertSoldPlayer(playerId);
+          .revertSoldPlayer(playerId, actor);
         if (typeof ack === 'function') ack({ ok: true, snapshot });
       } catch (err) {
         sendSocketError(socket, ack, err);
@@ -401,7 +465,11 @@ function attachSocketHandlers(io) {
         const { tournamentId } = tournamentOnlySchema.parse(rawPayload || {});
         assertJoinedTournament(socket, tournamentId);
         assertOrganizer(socket);
-        const result = await auctionManager.getSession(tournamentId).reAuctionUnsold();
+        const actor = {
+          id: socket.data.user?.isCaptainLink ? null : socket.data.user?.id || null,
+          name: socket.data.user?.name || 'Organizer',
+        };
+        const result = await auctionManager.getSession(tournamentId).reAuctionUnsold(actor);
         if (typeof ack === 'function') ack({ ok: true, ...result });
       } catch (err) {
         sendSocketError(socket, ack, err);
@@ -413,7 +481,11 @@ function attachSocketHandlers(io) {
         const { tournamentId } = tournamentOnlySchema.parse(rawPayload || {});
         assertJoinedTournament(socket, tournamentId);
         assertOrganizer(socket);
-        const snapshot = await auctionManager.getSession(tournamentId).endAuction();
+        const actor = {
+          id: socket.data.user?.isCaptainLink ? null : socket.data.user?.id || null,
+          name: socket.data.user?.name || 'Organizer',
+        };
+        const snapshot = await auctionManager.getSession(tournamentId).endAuction(actor);
         if (typeof ack === 'function') ack({ ok: true, snapshot });
       } catch (err) {
         sendSocketError(socket, ack, err);

@@ -24,6 +24,9 @@ function createInMemorySupabase() {
     invite_links: [],
     auction_state: [],
     auction_bids: [],
+    auction_audit_log: [],
+    auction_auto_bids: [],
+    team_strategy_notes: [],
   };
 
   function makeQuery(table) {
@@ -106,6 +109,23 @@ function createInMemorySupabase() {
 
       if (state.op === 'upsert') {
         const item = state.payload;
+        if (table === 'auction_auto_bids') {
+          const idx = db.auction_auto_bids.findIndex(
+            (r) =>
+              String(r.tournament_id) === String(item.tournament_id) &&
+              String(r.player_id) === String(item.player_id) &&
+              String(r.team_id) === String(item.team_id)
+          );
+          let row;
+          if (idx >= 0) {
+            db.auction_auto_bids[idx] = { ...db.auction_auto_bids[idx], ...item };
+            row = { ...db.auction_auto_bids[idx] };
+          } else {
+            row = { id: crypto.randomUUID(), created_at: new Date().toISOString(), ...item };
+            db.auction_auto_bids.push(row);
+          }
+          return { data: row, error: null };
+        }
         const idx = db.auction_state.findIndex(
           (r) => String(r.tournament_id) === String(item.tournament_id)
         );

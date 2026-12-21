@@ -10,6 +10,7 @@ const {
   throwIfError,
 } = require('../config/supabase');
 const { authenticate, authorize, signToken } = require('../middleware/auth');
+const env = require('../config/env');
 const { getActiveTournament } = require('../utils/tournament');
 const { asyncHandler, AppError } = require('../utils/errors');
 
@@ -105,7 +106,11 @@ router.post(
       .single();
     throwIfError(createErr);
 
-    res.status(201).json({ invite: mapInviteLink(created) });
+    const baseClientUrl = env.clientUrl.split(',')[0].trim().replace(/\/+$/, '');
+    res.status(201).json({
+      invite: mapInviteLink(created),
+      inviteUrl: `${baseClientUrl}/join/${created.token}`,
+    });
   })
 );
 

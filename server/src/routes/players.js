@@ -22,6 +22,14 @@ const registerSchema = z.object({
   photo: z.string().optional(),
   tournamentId: z.string().optional(),
   notes: z.string().optional(),
+  nationality: z.string().optional(),
+  isOverseas: z.union([z.boolean(), z.string()]).optional(),
+  battingStats: z.record(z.any()).optional(),
+  bowlingStats: z.record(z.any()).optional(),
+  recentPerformance: z.string().optional(),
+  previousAuctionPrice: z.coerce.number().min(0).optional().nullable(),
+  strengths: z.string().optional(),
+  weaknesses: z.string().optional(),
 });
 
 const updateSchema = registerSchema.partial().extend({

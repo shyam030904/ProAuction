@@ -6,7 +6,7 @@ const {
   mapPlayer,
   throwIfError,
 } = require('../config/supabase');
-const { getNextValidBid, getMaxAllowedBid, validateBid } = require('../utils/bidding');
+const { getNextValidBid, getMaxAllowedBid, getMinBasePrice, validateBid } = require('../utils/bidding');
 const { AppError } = require('../utils/errors');
 
 function shuffleArray(items) {
@@ -50,7 +50,7 @@ function mapNewBidRow(row) {
 
 /**
  * Isolated per-tournament auction session.
- * Owns its own serial mutex, timers, state, queue, and bid idempotency cache.
+ * Owns its own serial mutex, timers, state, queue, auto-bid resolution, and bid idempotency cache.
  * Emits ONLY to `io.to('auction:' + tournamentId)`.
  */
 class AuctionSession {
@@ -59,17 +59,13 @@ class AuctionSession {
     this.room = `auction:${this.tournamentId}`;
     this.io = io;
 
-    // Serial queue (mutex) to eliminate race conditions within this tournament
     this._queueTail = Promise.resolve();
-
-    // Per-session timers (cleared on pause, finalize, end, destroy)
     this._bidTimer = null;
     this._slideshowTimer = null;
 
-    // Authoritative session state
-    this.status = 'not_started'; // not_started | slideshow | running | paused | finished
-    this.orderMode = 'category'; // category | random
-    this.playerQueue = []; // ordered array of player UUIDs
+    this.status = 'not_started';
+    this.orderMode = 'category';
+    this.playerQueue = [];
     this.currentPlayerId = null;
     this.currentBid = 0;
     this.highestBidderTeamId = null;
@@ -78,22 +74,14 @@ class AuctionSession {
     this.bidSequence = 0;
     this.lastOutcome = null;
 
-    // Idempotency cache for client bidIds on this session
     this.processedBidIds = new Set();
-
-    // Slideshow transient state
     this.slideshowPlayers = [];
     this.slideshowIndex = 0;
     this.destroyed = false;
   }
 
-  /**
-   * Serializes all state-mutating operations for this tournament.
-   * Other tournaments run completely in parallel.
-   */
   enqueue(fn) {
     const run = this._queueTail.then(() => fn());
-    // Keep queue alive even if one operation rejects
     this._queueTail = run.catch(() => {});
     return run;
   }
@@ -218,72 +206,153 @@ class AuctionSession {
     return mapTournament(data);
   }
 
+  async _logAudit({ action, actorUserId = null, actorName = 'Organizer', playerId = null, teamId = null, details = {} }) {
+    try {
+      await supabase.from('auction_audit_log').insert({
+        tournament_id: this.tournamentId,
+        actor_user_id: actorUserId,
+        actor_name: actorName,
+        action,
+        player_id: playerId,
+        team_id: teamId,
+        details,
+      });
+    } catch (err) {
+      console.warn(`[AuctionSession:${this.tournamentId}] Audit log insert failed:`, err.message);
+    }
+  }
+
+  async getAuditLog(limit = 50) {
+    const { data, error } = await supabase
+      .from('auction_audit_log')
+      .select('*')
+      .eq('tournament_id', this.tournamentId)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    throwIfError(error);
+    return data || [];
+  }
+
+  async _getTeamSquadPlayers(teamId) {
+    const { data, error } = await supabase
+      .from('players')
+      .select('id, role, is_overseas, sold_price')
+      .eq('tournament_id', this.tournamentId)
+      .eq('sold_to_team_id', teamId)
+      .eq('status', 'sold');
+    throwIfError(error);
+    return (data || []).map((r) => ({
+      id: r.id,
+      role: r.role,
+      isOverseas: Boolean(r.is_overseas),
+      soldPrice: Number(r.sold_price || 0),
+    }));
+  }
+
   async getSnapshot() {
     await this._loadRowOrCreate();
     const tournament = await this._fetchTournament();
+    const nextQueueId = this.playerQueue[0] || null;
 
-    const [currentPlayerRes, highestTeamRes, teamsRes, recentBidsRes, playerRowsRes] =
-      await Promise.all([
-        this.currentPlayerId
-          ? supabase.from('players').select('*').eq('id', this.currentPlayerId).maybeSingle()
-          : Promise.resolve({ data: null, error: null }),
-        this.highestBidderTeamId
-          ? supabase
-              .from('teams')
-              .select('id, name, short_name, logo, color, remaining_purse, players_bought')
-              .eq('id', this.highestBidderTeamId)
-              .maybeSingle()
-          : Promise.resolve({ data: null, error: null }),
-        supabase
-          .from('teams')
-          .select('*')
-          .eq('tournament_id', this.tournamentId)
-          .order('name', { ascending: true }),
-        this.currentPlayerId
-          ? supabase
-              .from('auction_bids')
-              .select('*, team:teams(id, name, short_name, logo, color)')
-              .eq('tournament_id', this.tournamentId)
-              .eq('player_id', this.currentPlayerId)
-              .order('sequence', { ascending: false })
-              .limit(15)
-          : Promise.resolve({ data: [], error: null }),
-        supabase
-          .from('players')
-          .select('id, status')
-          .eq('tournament_id', this.tournamentId),
-      ]);
+    const [
+      currentPlayerRes,
+      nextPlayerRes,
+      highestTeamRes,
+      teamsRes,
+      recentBidsRes,
+      playerRowsRes,
+    ] = await Promise.all([
+      this.currentPlayerId
+        ? supabase.from('players').select('*').eq('id', this.currentPlayerId).maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+      nextQueueId
+        ? supabase
+            .from('players')
+            .select('id, name, role, category, photo, base_price, nationality, is_overseas')
+            .eq('id', nextQueueId)
+            .maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+      this.highestBidderTeamId
+        ? supabase
+            .from('teams')
+            .select('id, name, short_name, logo, color, remaining_purse, players_bought')
+            .eq('id', this.highestBidderTeamId)
+            .maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+      supabase
+        .from('teams')
+        .select('*')
+        .eq('tournament_id', this.tournamentId)
+        .order('name', { ascending: true }),
+      this.currentPlayerId
+        ? supabase
+            .from('auction_bids')
+            .select('*, team:teams(id, name, short_name, logo, color)')
+            .eq('tournament_id', this.tournamentId)
+            .eq('player_id', this.currentPlayerId)
+            .order('sequence', { ascending: false })
+            .limit(15)
+        : Promise.resolve({ data: [], error: null }),
+      supabase
+        .from('players')
+        .select('id, status, role, is_overseas, sold_to_team_id, sold_price')
+        .eq('tournament_id', this.tournamentId),
+    ]);
 
     throwIfError(currentPlayerRes.error);
+    throwIfError(nextPlayerRes.error);
     throwIfError(highestTeamRes.error);
     throwIfError(teamsRes.error);
     throwIfError(recentBidsRes.error);
     throwIfError(playerRowsRes.error);
 
     const currentPlayer = currentPlayerRes.data ? mapPlayer(currentPlayerRes.data) : null;
+    const nextPlayerPreview = nextPlayerRes.data ? mapPlayer(nextPlayerRes.data) : null;
     const highestBidderTeam = highestTeamRes.data ? mapTeam(highestTeamRes.data) : null;
     const teams = (teamsRes.data || []).map(mapTeam);
     const recentBids = (recentBidsRes.data || []).map(mapNewBidRow);
 
     const counts = { registered: 0, approved: 0, 'in-auction': 0, sold: 0, unsold: 0 };
+    const soldByTeam = new Map();
     for (const row of playerRowsRes.data || []) {
       if (counts[row.status] !== undefined) counts[row.status] += 1;
+      if (row.status === 'sold' && row.sold_to_team_id) {
+        const tid = String(row.sold_to_team_id);
+        if (!soldByTeam.has(tid)) soldByTeam.set(tid, []);
+        soldByTeam.get(tid).push({
+          role: row.role,
+          isOverseas: Boolean(row.is_overseas),
+          soldPrice: Number(row.sold_price || 0),
+        });
+      }
     }
 
     const hasBids = Boolean(this.highestBidderTeamId);
+    const tournamentBase = getMinBasePrice(tournament);
     const effectiveBase =
       currentPlayer && Number(currentPlayer.basePrice) > 0
         ? Number(currentPlayer.basePrice)
-        : auctionConfig.BASE_PRICE;
+        : tournamentBase;
 
     const nextValidBid = currentPlayer
       ? getNextValidBid(this.currentBid, effectiveBase, hasBids, tournament.incrementSlabs)
       : 0;
 
-    const enrichedTeams = teams.map((t) => ({
-      ...t,
-      maxAllowedBid: getMaxAllowedBid(t, tournament),
-    }));
+    const enrichedTeams = teams.map((t) => {
+      const squad = soldByTeam.get(String(t.id)) || [];
+      const roleCounts = {};
+      let overseasCount = 0;
+      for (const p of squad) {
+        roleCounts[p.role] = (roleCounts[p.role] || 0) + 1;
+        if (p.isOverseas) overseasCount += 1;
+      }
+      return {
+        ...t,
+        maxAllowedBid: getMaxAllowedBid(t, tournament),
+        roleCounts,
+        overseasCount,
+      };
+    });
 
     const slideshowPlayer =
       this.status === 'slideshow' && this.slideshowPlayers[this.slideshowIndex]
@@ -300,6 +369,7 @@ class AuctionSession {
         orderMode: this.orderMode,
         queueCount: this.playerQueue.length,
         currentPlayer,
+        nextPlayerPreview,
         currentBid: this.currentBid,
         hasBids,
         highestBidderTeamId: this.highestBidderTeamId,
@@ -340,7 +410,6 @@ class AuctionSession {
           this._scheduleBidTimer(this.timerEndsAt);
         }
       } else if (this.status === 'slideshow') {
-        // Resume cleanly into running & pick next player if server restarted mid-slideshow
         this.status = 'running';
         await this._persistState();
         if (!this.currentPlayerId && this.playerQueue.length > 0) {
@@ -350,9 +419,6 @@ class AuctionSession {
     });
   }
 
-  /**
-   * Organizer: Start auction (builds player queue in chosen order, runs slideshow, then opens bidding).
-   */
   async startAuction({ orderMode = 'category', skipSlideshow = false } = {}) {
     return this.enqueue(async () => {
       await this._loadRowOrCreate();
@@ -372,7 +438,6 @@ class AuctionSession {
         throw new AppError('No eligible players available to start auction', 400);
       }
 
-      // Normalize registered -> approved so they can be auctioned
       const regIds = eligible.filter((p) => p.status === 'registered').map((p) => p.id);
       if (regIds.length > 0) {
         const { error: normErr } = await supabase
@@ -402,7 +467,6 @@ class AuctionSession {
         });
       }
 
-      // Start slideshow before first player bidding
       this.status = 'slideshow';
       this.slideshowPlayers = ordered.slice(0, auctionConfig.SLIDESHOW_MAX_CARDS);
       this.slideshowIndex = 0;
@@ -474,7 +538,6 @@ class AuctionSession {
     }
 
     if (!nextId) {
-      // No more players in queue — pause on idle stage so organizer can re-auction unsold or end
       this.currentPlayerId = null;
       this.currentBid = 0;
       this.highestBidderTeamId = null;
@@ -499,8 +562,9 @@ class AuctionSession {
 
     const timerSec = Number(tournament.bidTimerSeconds) || auctionConfig.DEFAULT_BID_TIMER_SECONDS;
     const endsAt = new Date(Date.now() + timerSec * 1000).toISOString();
+    const tournamentBase = getMinBasePrice(tournament);
     const basePrice =
-      Number(playerRow.base_price) > 0 ? Number(playerRow.base_price) : auctionConfig.BASE_PRICE;
+      Number(playerRow.base_price) > 0 ? Number(playerRow.base_price) : tournamentBase;
 
     this.currentPlayerId = playerRow.id;
     this.currentBid = basePrice;
@@ -514,9 +578,176 @@ class AuctionSession {
     return this._broadcastSnapshot();
   }
 
-  /**
-   * Captain: Place a server-validated bid (idempotent via clientBidId).
-   */
+  _computeNextEndsAt(tournament) {
+    const timerSec = Number(tournament.bidTimerSeconds) || auctionConfig.DEFAULT_BID_TIMER_SECONDS;
+    const defaultMs = Date.now() + timerSec * 1000;
+
+    const winSec = Number(tournament.bidExtensionWindowSec || 0);
+    const addSec = Number(tournament.bidExtensionAddSec || 0);
+    if (winSec > 0 && addSec > 0 && this.timerEndsAt) {
+      const currentEndMs = new Date(this.timerEndsAt).getTime();
+      const remainingMs = currentEndMs - Date.now();
+      if (remainingMs <= winSec * 1000) {
+        const extendedMs = Math.max(Date.now(), currentEndMs) + addSec * 1000;
+        return {
+          endsAt: new Date(Math.max(defaultMs, extendedMs)).toISOString(),
+          extended: true,
+        };
+      }
+    }
+    return { endsAt: new Date(defaultMs).toISOString(), extended: false };
+  }
+
+  async _executeSingleBid({ teamId, userId = null, clientBidId = null, tournament, player }) {
+    const [{ data: teamRow, error: tErr }, teamSquadPlayers] = await Promise.all([
+      supabase
+        .from('teams')
+        .select('*')
+        .eq('id', teamId)
+        .eq('tournament_id', this.tournamentId)
+        .maybeSingle(),
+      tournament.overseasLimitEnabled || tournament.roleRequirementsEnabled
+        ? this._getTeamSquadPlayers(teamId)
+        : Promise.resolve(null),
+    ]);
+    throwIfError(tErr);
+    const team = mapTeam(teamRow);
+    if (!team) {
+      throw new AppError('Invalid team for this tournament', 400);
+    }
+
+    const hasBids = Boolean(this.highestBidderTeamId);
+    const check = validateBid({
+      team,
+      tournament,
+      player,
+      currentBid: this.currentBid,
+      hasBids,
+      highestBidderTeamId: this.highestBidderTeamId,
+      bidAmount: null,
+      teamSquadPlayers,
+    });
+
+    if (!check.ok) {
+      throw new AppError(check.reason, 400);
+    }
+
+    const nextSeq = this.bidSequence + 1;
+    const bidAmount = check.expectedBid;
+
+    const { data: bidRow, error: bidErr } = await supabase
+      .from('auction_bids')
+      .insert({
+        tournament_id: this.tournamentId,
+        player_id: player.id,
+        team_id: team.id,
+        user_id: userId,
+        client_bid_id: clientBidId || null,
+        sequence: nextSeq,
+        amount: bidAmount,
+        round: 1,
+      })
+      .select('*, team:teams(id, name, short_name, logo, color)')
+      .single();
+
+    if (bidErr) {
+      if (bidErr.code === '23505' && clientBidId) {
+        this.processedBidIds.add(clientBidId);
+        return { duplicate: true };
+      }
+      throwIfError(bidErr);
+    }
+
+    if (clientBidId) {
+      this.processedBidIds.add(clientBidId);
+    }
+
+    const { endsAt: newEndsAt, extended } = this._computeNextEndsAt(tournament);
+
+    this.currentBid = bidAmount;
+    this.highestBidderTeamId = team.id;
+    this.timerEndsAt = newEndsAt;
+    this.remainingMsOnPause = null;
+    this.bidSequence = nextSeq;
+
+    await this._persistState();
+    this._scheduleBidTimer(newEndsAt);
+
+    return {
+      duplicate: false,
+      bid: mapNewBidRow(bidRow),
+      team,
+      bidAmount,
+      newEndsAt,
+      extended,
+      nextSeq,
+    };
+  }
+
+  async _processAutoBids(tournament, player) {
+    if (!tournament.autoBidEnabled || this.status !== 'running' || !this.currentPlayerId) {
+      return;
+    }
+
+    for (let step = 0; step < 30; step += 1) {
+      const { data: activeAutos, error } = await supabase
+        .from('auction_auto_bids')
+        .select('*')
+        .eq('tournament_id', this.tournamentId)
+        .eq('player_id', player.id)
+        .eq('is_active', true)
+        .order('max_amount', { ascending: false })
+        .order('created_at', { ascending: true });
+      throwIfError(error);
+
+      if (!activeAutos || activeAutos.length === 0) break;
+
+      const hasBids = Boolean(this.highestBidderTeamId);
+      const tournamentBase = getMinBasePrice(tournament);
+      const effectiveBase = Number(player.basePrice) > 0 ? Number(player.basePrice) : tournamentBase;
+      const neededBid = getNextValidBid(
+        this.currentBid,
+        effectiveBase,
+        hasBids,
+        tournament.incrementSlabs
+      );
+
+      // Find highest-priority eligible challenger who is not already highest bidder
+      let placed = false;
+      for (const autoRow of activeAutos) {
+        if (
+          this.highestBidderTeamId &&
+          String(autoRow.team_id) === String(this.highestBidderTeamId)
+        ) {
+          continue;
+        }
+        if (Number(autoRow.max_amount) < neededBid) {
+          continue;
+        }
+
+        try {
+          await this._executeSingleBid({
+            teamId: autoRow.team_id,
+            userId: autoRow.user_id || null,
+            clientBidId: `autobid:${player.id}:${this.bidSequence + 1}`,
+            tournament,
+            player,
+          });
+          placed = true;
+          break;
+        } catch {
+          // Deactivate auto-bid if team hit purse safety / squad / overseas / role limit
+          await supabase
+            .from('auction_auto_bids')
+            .update({ is_active: false, updated_at: new Date().toISOString() })
+            .eq('id', autoRow.id);
+        }
+      }
+
+      if (!placed) break;
+    }
+  }
+
   async placeBid({ teamId, userId = null, clientBidId = null, expectedSequence = null }) {
     return this.enqueue(async () => {
       await this._loadRowOrCreate();
@@ -531,12 +762,10 @@ class AuctionSession {
         throw new AppError('Abhi koi player stage par nahi hai', 400);
       }
 
-      // Idempotency check (in-memory)
       if (clientBidId && this.processedBidIds.has(clientBidId)) {
         return this.getSnapshot();
       }
 
-      // Optional sequence check for stale/late client clicks
       if (
         expectedSequence != null &&
         Number.isFinite(Number(expectedSequence)) &&
@@ -545,92 +774,114 @@ class AuctionSession {
         throw new AppError('Price badal chuka hai, dubara try karein', 409);
       }
 
-      const [tournament, playerRes, teamRes] = await Promise.all([
+      const [tournament, playerRes] = await Promise.all([
         this._fetchTournament(),
         supabase.from('players').select('*').eq('id', this.currentPlayerId).maybeSingle(),
+      ]);
+      throwIfError(playerRes.error);
+      const player = mapPlayer(playerRes.data);
+      if (!player) throw new AppError('Active player not found', 400);
+
+      const res = await this._executeSingleBid({
+        teamId,
+        userId,
+        clientBidId,
+        tournament,
+        player,
+      });
+
+      if (res.duplicate) {
+        return this.getSnapshot();
+      }
+
+      // Let server-side auto-bidders counter-bid if enabled
+      await this._processAutoBids(tournament, player);
+
+      return this._broadcastSnapshot('auction:bid_placed', {
+        bid: res.bid,
+        currentBid: this.currentBid,
+        highestBidderTeamId: this.highestBidderTeamId,
+        team: {
+          id: res.team.id,
+          name: res.team.name,
+          shortName: res.team.shortName,
+          color: res.team.color,
+        },
+        endsAt: this.timerEndsAt,
+        extended: res.extended,
+        sequence: this.bidSequence,
+      });
+    });
+  }
+
+  async setAutoBid({ teamId, userId = null, maxAmount }) {
+    return this.enqueue(async () => {
+      await this._loadRowOrCreate();
+      const tournament = await this._fetchTournament();
+      if (!tournament.autoBidEnabled) {
+        throw new AppError('Auto-bid is disabled for this tournament', 400);
+      }
+      if (this.status !== 'running' || !this.currentPlayerId) {
+        throw new AppError('Auto-bid sirf running player par set kar sakte hain', 400);
+      }
+
+      const [{ data: teamRow, error: tErr }, { data: pRow, error: pErr }] = await Promise.all([
         supabase
           .from('teams')
           .select('*')
           .eq('id', teamId)
           .eq('tournament_id', this.tournamentId)
           .maybeSingle(),
+        supabase.from('players').select('*').eq('id', this.currentPlayerId).maybeSingle(),
       ]);
-      throwIfError(playerRes.error);
-      throwIfError(teamRes.error);
+      throwIfError(tErr);
+      throwIfError(pErr);
 
-      const player = mapPlayer(playerRes.data);
-      const team = mapTeam(teamRes.data);
-      if (!player || !team) {
-        throw new AppError('Invalid team or player for this tournament', 400);
+      const team = mapTeam(teamRow);
+      const player = mapPlayer(pRow);
+      if (!team || !player) throw new AppError('Invalid team or player', 400);
+
+      const numericMax = Number(maxAmount);
+      const maxAllowed = getMaxAllowedBid(team, tournament);
+      if (!Number.isFinite(numericMax) || numericMax <= 0) {
+        throw new AppError('Valid max auto-bid amount daalein', 400);
+      }
+      if (numericMax > maxAllowed || numericMax > Number(team.remainingPurse)) {
+        throw new AppError(
+          `Max auto-bid purse safety limit (${maxAllowed}) se zyada nahi ho sakta`,
+          400
+        );
       }
 
-      const hasBids = Boolean(this.highestBidderTeamId);
-      const check = validateBid({
-        team,
-        tournament,
-        player,
-        currentBid: this.currentBid,
-        hasBids,
-        highestBidderTeamId: this.highestBidderTeamId,
-        bidAmount: null, // Server-authoritative next valid bid
-      });
-
-      if (!check.ok) {
-        throw new AppError(check.reason, 400);
-      }
-
-      const nextSeq = this.bidSequence + 1;
-      const bidAmount = check.expectedBid;
-
-      const { data: bidRow, error: bidErr } = await supabase
-        .from('auction_bids')
-        .insert({
+      const { error: upErr } = await supabase.from('auction_auto_bids').upsert(
+        {
           tournament_id: this.tournamentId,
           player_id: player.id,
           team_id: team.id,
           user_id: userId,
-          client_bid_id: clientBidId || null,
-          sequence: nextSeq,
-          amount: bidAmount,
-          round: 1,
-        })
-        .select('*, team:teams(id, name, short_name, logo, color)')
-        .single();
+          max_amount: numericMax,
+          is_active: true,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'tournament_id,player_id,team_id' }
+      );
+      throwIfError(upErr);
 
-      if (bidErr) {
-        // Unique constraint violation on (tournament_id, client_bid_id) -> idempotent duplicate
-        if (bidErr.code === '23505' && clientBidId) {
-          this.processedBidIds.add(clientBidId);
-          return this.getSnapshot();
-        }
-        throwIfError(bidErr);
-      }
+      await this._processAutoBids(tournament, player);
+      return this._broadcastSnapshot();
+    });
+  }
 
-      if (clientBidId) {
-        this.processedBidIds.add(clientBidId);
-      }
-
-      const timerSec = Number(tournament.bidTimerSeconds) || auctionConfig.DEFAULT_BID_TIMER_SECONDS;
-      const newEndsAt = new Date(Date.now() + timerSec * 1000).toISOString();
-
-      this.currentBid = bidAmount;
-      this.highestBidderTeamId = team.id;
-      this.timerEndsAt = newEndsAt;
-      this.remainingMsOnPause = null;
-      this.bidSequence = nextSeq;
-
-      await this._persistState();
-      this._scheduleBidTimer(newEndsAt);
-
-      const mappedBid = mapNewBidRow(bidRow);
-      return this._broadcastSnapshot('auction:bid_placed', {
-        bid: mappedBid,
-        currentBid: bidAmount,
-        highestBidderTeamId: team.id,
-        team: { id: team.id, name: team.name, shortName: team.shortName, color: team.color },
-        endsAt: newEndsAt,
-        sequence: nextSeq,
-      });
+  async cancelAutoBid({ teamId }) {
+    return this.enqueue(async () => {
+      if (!this.currentPlayerId) return this.getSnapshot();
+      await supabase
+        .from('auction_auto_bids')
+        .update({ is_active: false, updated_at: new Date().toISOString() })
+        .eq('tournament_id', this.tournamentId)
+        .eq('player_id', this.currentPlayerId)
+        .eq('team_id', teamId);
+      return this.getSnapshot();
     });
   }
 
@@ -649,7 +900,7 @@ class AuctionSession {
     return this._finalizeUnsoldInternal();
   }
 
-  async _finalizeSoldInternal() {
+  async _finalizeSoldInternal(actor = null) {
     this.clearBidTimer();
     const playerId = this.currentPlayerId;
     const teamId = this.highestBidderTeamId;
@@ -659,7 +910,6 @@ class AuctionSession {
       throw new AppError('No active player or highest bidder to mark sold', 400);
     }
 
-    // Atomic Postgres transaction: deduct purse + increment squad + mark player sold
     const { error: rpcErr } = await supabase.rpc('finalize_player_sale', {
       p_tournament_id: this.tournamentId,
       p_player_id: playerId,
@@ -687,6 +937,7 @@ class AuctionSession {
       teamName: team.name,
       teamShortName: team.shortName,
       teamColor: team.color,
+      teamLogo: team.logo,
       amount,
       at: new Date().toISOString(),
     };
@@ -699,10 +950,20 @@ class AuctionSession {
     this.lastOutcome = outcome;
 
     await this._persistState();
+    if (actor) {
+      await this._logAudit({
+        action: 'MARK_SOLD',
+        actorUserId: actor.id,
+        actorName: actor.name,
+        playerId: player.id,
+        teamId: team.id,
+        details: { amount, playerName: player.name, teamName: team.name },
+      });
+    }
     return this._broadcastSnapshot('auction:player_sold', { player, team, amount, outcome });
   }
 
-  async _finalizeUnsoldInternal() {
+  async _finalizeUnsoldInternal(actor = null) {
     this.clearBidTimer();
     const playerId = this.currentPlayerId;
     if (!playerId) throw new AppError('No active player', 400);
@@ -738,10 +999,17 @@ class AuctionSession {
     this.lastOutcome = outcome;
 
     await this._persistState();
+    if (actor) {
+      await this._logAudit({
+        action: 'MARK_UNSOLD',
+        actorUserId: actor.id,
+        actorName: actor.name,
+        playerId: player.id,
+        details: { playerName: player.name },
+      });
+    }
     return this._broadcastSnapshot('auction:player_unsold', { player, outcome });
   }
-
-  // ---- Organizer Super Power Controls ----
 
   async pauseAuction() {
     return this.enqueue(async () => {
@@ -822,7 +1090,7 @@ class AuctionSession {
     });
   }
 
-  async skipPlayer() {
+  async skipPlayer(actor = null) {
     return this.enqueue(async () => {
       await this._loadRowOrCreate();
       if (!this.currentPlayerId) {
@@ -831,17 +1099,22 @@ class AuctionSession {
       this.clearBidTimer();
 
       const skippedId = this.currentPlayerId;
-      // Delete any bids on the skipped round for this player? Keep bids or just reset player to approved
       await supabase
         .from('players')
         .update({ status: 'approved' })
         .eq('id', skippedId)
         .eq('tournament_id', this.tournamentId);
 
-      // Push skipped player to end of queue
       if (!this.playerQueue.includes(skippedId)) {
         this.playerQueue.push(skippedId);
       }
+
+      await this._logAudit({
+        action: 'SKIP_PLAYER',
+        actorUserId: actor?.id || null,
+        actorName: actor?.name || 'Organizer',
+        playerId: skippedId,
+      });
 
       this.currentPlayerId = null;
       this.currentBid = 0;
@@ -857,7 +1130,7 @@ class AuctionSession {
     });
   }
 
-  async undoLastBid() {
+  async undoLastBid(actor = null) {
     return this.enqueue(async () => {
       await this._loadRowOrCreate();
       if (!this.currentPlayerId) {
@@ -867,7 +1140,7 @@ class AuctionSession {
       const [{ data: playerRow, error: pErr }, { data: lastBid, error: bErr }] = await Promise.all([
         supabase
           .from('players')
-          .select('id, base_price')
+          .select('id, name, base_price')
           .eq('id', this.currentPlayerId)
           .maybeSingle(),
         supabase
@@ -899,17 +1172,18 @@ class AuctionSession {
         .maybeSingle();
       throwIfError(prevErr);
 
+      const tournament = await this._fetchTournament();
+      const tournamentBase = getMinBasePrice(tournament);
       const basePrice =
         playerRow && Number(playerRow.base_price) > 0
           ? Number(playerRow.base_price)
-          : auctionConfig.BASE_PRICE;
+          : tournamentBase;
 
       this.currentBid = prevBid ? Number(prevBid.amount) : basePrice;
       this.highestBidderTeamId = prevBid ? prevBid.team_id : null;
       this.bidSequence += 1;
 
       if (this.status === 'running') {
-        const tournament = await this._fetchTournament();
         const timerSec =
           Number(tournament.bidTimerSeconds) || auctionConfig.DEFAULT_BID_TIMER_SECONDS;
         this.timerEndsAt = new Date(Date.now() + timerSec * 1000).toISOString();
@@ -917,53 +1191,71 @@ class AuctionSession {
       }
 
       await this._persistState();
+      await this._logAudit({
+        action: 'UNDO_BID',
+        actorUserId: actor?.id || null,
+        actorName: actor?.name || 'Organizer',
+        playerId: this.currentPlayerId,
+        teamId: lastBid.team_id,
+        details: {
+          removedAmount: Number(lastBid.amount),
+          restoredAmount: this.currentBid,
+          playerName: playerRow?.name || '',
+        },
+      });
       return this._broadcastSnapshot();
     });
   }
 
-  async markSold() {
+  async markSold(actor = null) {
     return this.enqueue(async () => {
       await this._loadRowOrCreate();
       if (!this.currentPlayerId) throw new AppError('No active player', 400);
       if (!this.highestBidderTeamId) {
         throw new AppError('Abhi koi bid nahi aayi hai. Unsold mark karein.', 400);
       }
-      return this._finalizeSoldInternal();
+      return this._finalizeSoldInternal(actor);
     });
   }
 
-  async markUnsold() {
+  async markUnsold(actor = null) {
     return this.enqueue(async () => {
       await this._loadRowOrCreate();
       if (!this.currentPlayerId) throw new AppError('No active player', 400);
-      return this._finalizeUnsoldInternal();
+      return this._finalizeUnsoldInternal(actor);
     });
   }
 
-  async revertSoldPlayer(playerId) {
+  async revertSoldPlayer(playerId, actor = null) {
     return this.enqueue(async () => {
       await this._loadRowOrCreate();
       if (!playerId) throw new AppError('playerId is required', 400);
 
-      // Atomic Postgres transaction: refund purse, decrement squad, set player approved
-      const { error: rpcErr } = await supabase.rpc('revert_player_sale', {
+      const { data: rpcRes, error: rpcErr } = await supabase.rpc('revert_player_sale', {
         p_tournament_id: this.tournamentId,
         p_player_id: playerId,
       });
       throwIfError(rpcErr);
 
-      // Put reverted player at the front of the queue
       this.playerQueue = [playerId, ...this.playerQueue.filter((id) => String(id) !== String(playerId))];
       if (this.status === 'finished') {
         this.status = 'paused';
       }
 
       await this._persistState();
+      await this._logAudit({
+        action: 'REVERT_SOLD',
+        actorUserId: actor?.id || null,
+        actorName: actor?.name || 'Organizer',
+        playerId,
+        teamId: rpcRes?.team_id || null,
+        details: { refundedAmount: rpcRes?.refunded_amount || 0 },
+      });
       return this._broadcastSnapshot();
     });
   }
 
-  async reAuctionUnsold() {
+  async reAuctionUnsold(actor = null) {
     return this.enqueue(async () => {
       await this._loadRowOrCreate();
       const { data: unsoldRows, error } = await supabase
@@ -991,12 +1283,18 @@ class AuctionSession {
       }
 
       await this._persistState();
+      await this._logAudit({
+        action: 'REAUCTION_UNSOLD',
+        actorUserId: actor?.id || null,
+        actorName: actor?.name || 'Organizer',
+        details: { movedCount: movedIds.length },
+      });
       const snapshot = await this._broadcastSnapshot();
       return { movedCount: movedIds.length, snapshot };
     });
   }
 
-  async endAuction() {
+  async endAuction(actor = null) {
     return this.enqueue(async () => {
       await this._loadRowOrCreate();
       this.clearAllTimers();
@@ -1018,6 +1316,11 @@ class AuctionSession {
       this.slideshowPlayers = [];
 
       await this._persistState();
+      await this._logAudit({
+        action: 'END_AUCTION',
+        actorUserId: actor?.id || null,
+        actorName: actor?.name || 'Organizer',
+      });
       return this._broadcastSnapshot('auction:status_changed', {
         status: 'finished',
         endsAt: null,

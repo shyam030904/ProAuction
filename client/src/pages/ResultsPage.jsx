@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Trophy, Users, History, Ban, CheckCircle2, Wallet, Flame } from 'lucide-react';
-import api from '../api/client';
+import { Trophy, Users, History, Ban, CheckCircle2, Wallet, Flame, Download, Printer, BarChart3, Image as ImageIcon } from 'lucide-react';
+import api, { API_URL } from '../api/client';
 import { formatMoney, ROLE_BADGE_CLASSES } from '../utils/format';
 import Avatar from '../components/Avatar';
 import Spinner from '../components/Spinner';
@@ -23,7 +23,39 @@ export default function ResultsPage() {
   if (loading) return <Spinner label="Loading auction results..." />;
   if (!data) return <p className="text-center py-12 text-slate-500">No results available.</p>;
 
-  const { summary, teamSquads, unsoldPlayers, leaderboard } = data;
+  const { summary, teamSquads, unsoldPlayers, leaderboard, tournament } = data;
+
+  const downloadTeamCardImage = (team, players, totalSpent) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 720;
+    canvas.height = 180 + Math.max(1, players.length) * 34;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#0B0F19';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = team.color || '#f59e0b';
+    ctx.fillRect(0, 0, canvas.width, 8);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 28px sans-serif';
+    ctx.fillText(team.name, 28, 52);
+    ctx.fillStyle = '#f59e0b';
+    ctx.font = 'bold 16px monospace';
+    ctx.fillText(
+      `Players: ${players.length}  |  Spent: ${formatMoney(totalSpent)}  |  Left: ${formatMoney(team.remainingPurse)}`,
+      28,
+      84
+    );
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '15px sans-serif';
+    players.forEach((p, i) => {
+      const y = 128 + i * 32;
+      ctx.fillText(`${i + 1}. ${p.name} (${p.role})`, 28, y);
+      ctx.fillText(formatMoney(p.soldPrice), 560, y);
+    });
+    const link = document.createElement('a');
+    link.download = `${team.shortName || team.name}-squad.png`;
+    link.href = canvas.toDataURL('image/png');
+    link.click();
+  };
 
   return (
     <div className="space-y-6">
@@ -35,7 +67,29 @@ export default function ResultsPage() {
           <h1 className="text-3xl font-extrabold text-slate-900 mt-0.5">
             Results & History
           </h1>
-          <p className="text-sm text-slate-500 mt-1">{data.tournament?.name}</p>
+          <p className="text-sm text-slate-500 mt-1">{tournament?.name}</p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 print:hidden">
+          <a
+            href={`${API_URL}/results/export?tournamentId=${tournament?._id || ''}&format=xlsx`}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B0F19] text-white text-xs font-bold hover:bg-slate-800"
+          >
+            <Download className="w-3.5 h-3.5 text-amber-400" /> Excel (.xlsx)
+          </a>
+          <a
+            href={`${API_URL}/results/export?tournamentId=${tournament?._id || ''}&format=csv`}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-slate-300 text-slate-800 text-xs font-bold hover:bg-slate-50"
+          >
+            <Download className="w-3.5 h-3.5" /> CSV
+          </a>
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold hover:bg-amber-400"
+          >
+            <Printer className="w-3.5 h-3.5" /> Print / PDF
+          </button>
         </div>
       </div>
 
@@ -70,6 +124,7 @@ export default function ResultsPage() {
       <div className="inline-flex p-1 rounded-2xl bg-white border border-slate-200/80 shadow-soft overflow-x-auto max-w-full">
         {[
           { id: 'squads', label: 'Team Squads', icon: Users },
+          { id: 'compare', label: 'Team Comparison', icon: BarChart3 },
           { id: 'leaderboard', label: 'Top Buys', icon: Trophy },
           { id: 'unsold', label: `Unsold (${unsoldPlayers.length})`, icon: Ban },
         ].map((t) => {
@@ -115,13 +170,23 @@ export default function ResultsPage() {
                     </p>
                   </div>
                 </div>
-                <div className="text-right">
-                  <p className="text-[10px] uppercase tracking-wider text-white/75 font-bold">
-                    Remaining
-                  </p>
-                  <p className="font-mono font-extrabold tabular-nums">
-                    {formatMoney(team.remainingPurse)}
-                  </p>
+                <div className="text-right flex items-center gap-3">
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider text-white/75 font-bold">
+                      Remaining
+                    </p>
+                    <p className="text-sm font-mono font-extrabold">
+                      {formatMoney(team.remainingPurse)}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => downloadTeamCardImage(team, players, totalSpent)}
+                    title="Export Team Card PNG"
+                    className="p-2 rounded-lg bg-white/15 hover:bg-white/25 text-white transition print:hidden"
+                  >
+                    <ImageIcon className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
 
@@ -158,6 +223,39 @@ export default function ResultsPage() {
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {tab === 'compare' && (
+        <div className="bg-card-surface overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              <tr>
+                <th className="px-5 py-3 text-left">Team</th>
+                <th className="px-4 py-3 text-right">Squad</th>
+                <th className="px-4 py-3 text-right">Total Spent</th>
+                <th className="px-4 py-3 text-right">Remaining</th>
+                <th className="px-4 py-3 text-right">Avg / Player</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {teamSquads.map(({ team, players, totalSpent }) => (
+                <tr key={team._id} className="hover:bg-slate-50/80">
+                  <td className="px-5 py-3 font-bold text-slate-900">{team.name}</td>
+                  <td className="px-4 py-3 text-right font-mono">{players.length}</td>
+                  <td className="px-4 py-3 text-right font-mono font-bold text-amber-600">
+                    {formatMoney(totalSpent)}
+                  </td>
+                  <td className="px-4 py-3 text-right font-mono text-emerald-700 font-bold">
+                    {formatMoney(team.remainingPurse)}
+                  </td>
+                  <td className="px-4 py-3 text-right font-mono text-slate-600">
+                    {players.length ? formatMoney(Math.round(totalSpent / players.length)) : '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
 

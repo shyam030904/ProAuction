@@ -13,6 +13,9 @@ import {
   Trophy,
   Eye,
   Flame,
+  Zap,
+  Globe,
+  ArrowRight,
 } from 'lucide-react';
 import api, { getErrorMessage } from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -24,6 +27,7 @@ import { playBidSound, playSoldSound, playUnsoldSound } from '../utils/sound';
 import Avatar from '../components/Avatar';
 import Spinner from '../components/Spinner';
 import OrganizerControls from '../components/OrganizerControls';
+import TeamStrategyDrawer from '../components/TeamStrategyDrawer';
 
 function createBidId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -47,6 +51,8 @@ export default function AuctionRoomPage() {
   const [approvedPlayers, setApprovedPlayers] = useState([]);
   const [soldPlayers, setSoldPlayers] = useState([]);
   const [bannerOutcome, setBannerOutcome] = useState(null);
+  const [bidFlash, setBidFlash] = useState(false);
+  const [autoBidInput, setAutoBidInput] = useState('');
 
   const effectiveTournamentId = routeTournamentId || snapshot?.tournamentId || snapshot?.tournament?.id;
   const isOrganizer = viewerRole ? viewerRole === 'organizer' : user?.role === 'admin';
@@ -87,7 +93,6 @@ export default function AuctionRoomPage() {
     fetchOrganizerLists();
   }, [fetchOrganizerLists, snapshot?.counts?.approved, snapshot?.counts?.sold]);
 
-  // Socket room subscription + reconnect sync
   useEffect(() => {
     if (!socket || !effectiveTournamentId) return;
 
@@ -110,14 +115,19 @@ export default function AuctionRoomPage() {
       setSnapshot(data);
     };
 
-    const handleBidPlaced = () => {
+    const handleBidPlaced = (payload) => {
+      setBidFlash(true);
+      setTimeout(() => setBidFlash(false), 450);
+      if (payload?.extended) {
+        toast.info('Last-second bid! Timer extended');
+      }
       if (soundOn) playBidSound();
     };
 
     const handleSold = (payload) => {
       setBannerOutcome(payload?.outcome || { type: 'sold', ...payload });
       if (soundOn) playSoldSound();
-      setTimeout(() => setBannerOutcome(null), 4000);
+      setTimeout(() => setBannerOutcome(null), 4500);
     };
 
     const handleUnsold = (payload) => {
@@ -172,6 +182,7 @@ export default function AuctionRoomPage() {
   const recentBids = snapshot?.recentBids || [];
   const counts = snapshot?.counts || {};
   const player = state?.currentPlayer || null;
+  const nextPreview = state?.nextPlayerPreview || null;
   const leader = state?.highestBidderTeam || null;
 
   const secondsLeft = useAuctionTimer(
@@ -246,6 +257,30 @@ export default function AuctionRoomPage() {
     );
   };
 
+  const handleSetAutoBid = () => {
+    if (!socket || !effectiveTournamentId || !autoBidInput) return;
+    setBusy(true);
+    socket.emit(
+      'auction:set_auto_bid',
+      { tournamentId: effectiveTournamentId, maxAmount: Number(autoBidInput) },
+      (res) => {
+        setBusy(false);
+        if (res?.ok) {
+          toast.success(`Auto-bid set up to ${formatMoney(Number(autoBidInput))}`);
+        } else if (res?.error) {
+          toast.error(res.error);
+        }
+      }
+    );
+  };
+
+  const handleCancelAutoBid = () => {
+    if (!socket || !effectiveTournamentId) return;
+    socket.emit('auction:cancel_auto_bid', { tournamentId: effectiveTournamentId }, (res) => {
+      if (res?.ok) toast.info('Auto-bid cancelled');
+    });
+  };
+
   if (loading) return <Spinner label="Connecting to live auction room..." />;
   if (!tournament) {
     return (
@@ -261,10 +296,16 @@ export default function AuctionRoomPage() {
     : 0;
   const urgent = secondsLeft <= 5 && state?.status === 'running';
 
+  // Leaderboard sorted by spending (totalPurse - remainingPurse)
+  const leaderboardTeams = [...teams].sort(
+    (a, b) =>
+      Number(b.totalPurse - b.remainingPurse) - Number(a.totalPurse - a.remainingPurse)
+  );
+
   return (
-    <div className="space-y-5 pb-24 lg:pb-6">
+    <div className="space-y-5 pb-28 lg:pb-6">
       {/* Top Broadcast Header */}
-      <div className="bg-[#0B0F19] text-white rounded-2xl px-4 sm:px-5 py-3.5 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+      <div className="bg-gradient-to-r from-[#0B0F19] via-[#111827] to-[#0B0F19] text-white rounded-2xl px-4 sm:px-5 py-3.5 border border-amber-500/20 flex flex-wrap items-center justify-between gap-3 shadow-lg">
         <div className="flex items-center gap-3 min-w-0">
           <span
             className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-extrabold uppercase tracking-wider border ${
@@ -312,7 +353,7 @@ export default function AuctionRoomPage() {
             target="_blank"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-400 font-bold transition"
           >
-            <Eye className="w-3.5 h-3.5" /> Watch Link
+            <Eye className="w-3.5 h-3.5" /> Watch
           </Link>
 
           <Link
@@ -324,24 +365,24 @@ export default function AuctionRoomPage() {
         </div>
       </div>
 
-      {/* SOLD / UNSOLD Outcome Banner */}
+      {/* IPL-Style SOLD / UNSOLD Celebration Banner */}
       {bannerOutcome && (
         <div
-          className={`rounded-2xl p-5 text-center text-white border shadow-lg ${
+          className={`rounded-2xl p-6 text-center text-white border-2 shadow-2xl transition-transform duration-300 scale-[1.01] ${
             bannerOutcome.type === 'sold'
-              ? 'bg-emerald-900/90 border-emerald-500'
-              : 'bg-rose-900/90 border-rose-500'
+              ? 'bg-gradient-to-r from-emerald-950 via-emerald-800 to-emerald-950 border-amber-400 animate-pulse'
+              : 'bg-gradient-to-r from-rose-950 via-rose-900 to-rose-950 border-rose-500'
           }`}
         >
-          <p className="text-xs font-extrabold uppercase tracking-widest opacity-80">
-            {bannerOutcome.type === 'sold' ? 'HAMMER DOWN — SOLD!' : 'UNSOLD'}
+          <p className="text-xs font-extrabold uppercase tracking-[0.2em] text-amber-300">
+            {bannerOutcome.type === 'sold' ? '🔨 HAMMER DOWN — SOLD!' : 'PLAYER UNSOLD'}
           </p>
-          <p className="text-2xl font-black mt-1">
+          <p className="text-2xl sm:text-3xl font-black mt-1">
             {bannerOutcome.playerName || bannerOutcome.player?.name}
             {bannerOutcome.type === 'sold' && (
               <>
                 {' '}
-                → {bannerOutcome.teamName || bannerOutcome.team?.name} (
+                → <span className="text-amber-300">{bannerOutcome.teamName || bannerOutcome.team?.name}</span> (
                 {formatMoney(bannerOutcome.amount)})
               </>
             )}
@@ -375,7 +416,7 @@ export default function AuctionRoomPage() {
               <h2 className="text-3xl font-black">{state.slideshowPlayer.name}</h2>
               <p className="text-sm text-slate-300">
                 {state.slideshowPlayer.role} · Age {state.slideshowPlayer.age} · Base{' '}
-                {formatMoney(state.slideshowPlayer.basePrice || 2000)}
+                {formatMoney(state.slideshowPlayer.basePrice || tournament.defaultBasePrice || 2000)}
               </p>
             </div>
           ) : state?.status === 'finished' ? (
@@ -388,20 +429,20 @@ export default function AuctionRoomPage() {
               </p>
               <div className="flex justify-center gap-3 pt-2">
                 <Link
-                  to="/team"
+                  to="/results"
                   className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-sm"
                 >
-                  View Team Cards & Results
+                  View Final Results & Reports
                 </Link>
               </div>
             </div>
           ) : player ? (
-            <div className="bg-[#0B0F19] text-white border border-slate-800 rounded-2xl p-6 space-y-6 shadow-lg">
+            <div className="bg-gradient-to-b from-[#0F172A] to-[#0B0F19] text-white border border-amber-500/30 rounded-2xl p-6 space-y-5 shadow-2xl">
               {/* Timer Progress Bar */}
-              <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+              <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
                 <div
                   className={`h-full transition-all duration-150 ${
-                    urgent ? 'bg-rose-500' : 'bg-amber-400'
+                    urgent ? 'bg-rose-500' : 'bg-gradient-to-r from-amber-500 to-yellow-300'
                   }`}
                   style={{ width: `${timerPct}%` }}
                 />
@@ -410,25 +451,67 @@ export default function AuctionRoomPage() {
               <div className="flex flex-col sm:flex-row items-center gap-6">
                 <Avatar src={player.photo} name={player.name} size="xl" />
                 <div className="flex-1 text-center sm:text-left space-y-2">
-                  <span
-                    className={`inline-block px-3 py-1 rounded-full text-xs font-bold ${
-                      ROLE_BADGE_CLASSES[player.role] || 'bg-slate-800 text-slate-200'
-                    }`}
-                  >
-                    {player.role}
-                  </span>
+                  <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+                    <span
+                      className={`inline-block px-3 py-1 rounded-full text-xs font-bold ${
+                        ROLE_BADGE_CLASSES[player.role] || 'bg-slate-800 text-slate-200'
+                      }`}
+                    >
+                      {player.role}
+                    </span>
+                    {player.nationality && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-slate-800 text-slate-200 border border-slate-700">
+                        <Globe className="w-3 h-3 text-amber-400" />
+                        {player.nationality} {player.isOverseas ? '(Overseas)' : ''}
+                      </span>
+                    )}
+                  </div>
                   <h2 className="text-3xl font-black tracking-tight">{player.name}</h2>
                   <p className="text-sm text-slate-400">
                     Age: <strong className="text-slate-200">{player.age}</strong> · Category:{' '}
                     <strong className="text-amber-400">{player.category}</strong> · Base:{' '}
-                    <strong className="text-slate-200">{formatMoney(player.basePrice || 2000)}</strong>
+                    <strong className="text-slate-200">
+                      {formatMoney(player.basePrice || tournament.defaultBasePrice || 2000)}
+                    </strong>
                   </p>
+
+                  {/* Optional Player Stats & Strengths (only render filled fields) */}
+                  {(player.recentPerformance ||
+                    player.strengths ||
+                    player.weaknesses ||
+                    player.previousAuctionPrice != null) && (
+                    <div className="flex flex-wrap gap-2 pt-1 text-[11px]">
+                      {player.recentPerformance && (
+                        <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300">
+                          Form: <strong className="text-white">{player.recentPerformance}</strong>
+                        </span>
+                      )}
+                      {player.previousAuctionPrice != null && (
+                        <span className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-300">
+                          Prev Price:{' '}
+                          <strong className="text-amber-400">
+                            {formatMoney(player.previousAuctionPrice)}
+                          </strong>
+                        </span>
+                      )}
+                      {player.strengths && (
+                        <span className="px-2.5 py-1 rounded-lg bg-emerald-950/60 border border-emerald-800/50 text-emerald-300">
+                          + {player.strengths}
+                        </span>
+                      )}
+                      {player.weaknesses && (
+                        <span className="px-2.5 py-1 rounded-lg bg-rose-950/60 border border-rose-800/50 text-rose-300">
+                          - {player.weaknesses}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div
                   className={`px-5 py-4 rounded-2xl border text-center min-w-[110px] ${
                     urgent
-                      ? 'bg-rose-500/15 border-rose-500/50 text-rose-300'
+                      ? 'bg-rose-500/20 border-rose-500 text-rose-300 animate-pulse'
                       : 'bg-slate-900 border-slate-700 text-amber-400'
                   }`}
                 >
@@ -437,8 +520,12 @@ export default function AuctionRoomPage() {
                 </div>
               </div>
 
-              {/* Current Bid & Leading Team */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-900/90 border border-slate-800 rounded-2xl p-4">
+              {/* Current Bid & Leading Team (with Team Logo & Color) */}
+              <div
+                className={`grid grid-cols-1 sm:grid-cols-2 gap-4 bg-[#0B0F19] border rounded-2xl p-4 transition-all duration-300 ${
+                  bidFlash ? 'border-amber-400 ring-2 ring-amber-400/40 scale-[1.01]' : 'border-slate-800'
+                }`}
+              >
                 <div>
                   <p className="text-xs uppercase tracking-wider text-slate-400 font-bold">
                     {state?.hasBids ? 'Current Highest Bid' : 'Opening Base Price'}
@@ -453,9 +540,11 @@ export default function AuctionRoomPage() {
                   </p>
                   {leader ? (
                     <div className="flex items-center gap-2.5 mt-1.5">
-                      <span
-                        className="w-3.5 h-3.5 rounded-full shrink-0"
-                        style={{ backgroundColor: leader.color || '#f59e0b' }}
+                      <Avatar
+                        src={leader.logo}
+                        name={leader.shortName || leader.name}
+                        size="sm"
+                        color={leader.color || '#f59e0b'}
                       />
                       <span className="text-xl font-extrabold text-white truncate">
                         {leader.name}
@@ -467,15 +556,15 @@ export default function AuctionRoomPage() {
                 </div>
               </div>
 
-              {/* Captain Big Bid Button */}
+              {/* Captain Desktop Bid Button & Optional Auto-Bid */}
               {isCaptain && myTeam && (
-                <div className="space-y-2">
+                <div className="space-y-3">
                   <button
                     onClick={handlePlaceBid}
                     disabled={busy || !canBid}
-                    className={`w-full py-4 px-6 rounded-2xl font-black text-lg flex items-center justify-center gap-3 transition shadow-lg ${
+                    className={`hidden lg:flex w-full py-4 px-6 rounded-2xl font-black text-lg items-center justify-center gap-3 transition shadow-lg ${
                       canBid
-                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 active:scale-[0.99]'
+                        ? 'bg-gradient-to-r from-amber-500 to-yellow-400 hover:from-amber-400 hover:to-yellow-300 text-slate-950 active:scale-[0.99]'
                         : 'bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed'
                     }`}
                   >
@@ -488,6 +577,36 @@ export default function AuctionRoomPage() {
                       <span>{bidBlockReason || 'Bidding Unavailable'}</span>
                     )}
                   </button>
+
+                  {tournament.autoBidEnabled && (
+                    <div className="flex flex-wrap items-center gap-2 bg-slate-900/90 border border-slate-800 rounded-xl p-3">
+                      <Zap className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span className="text-xs font-bold text-slate-300">Auto-Bid Max:</span>
+                      <input
+                        type="number"
+                        value={autoBidInput}
+                        onChange={(e) => setAutoBidInput(e.target.value)}
+                        placeholder={`Max <= ${myTeam.maxAllowedBid}`}
+                        className="w-36 bg-[#0B0F19] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-amber-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSetAutoBid}
+                        disabled={busy || !autoBidInput}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs disabled:opacity-40"
+                      >
+                        Set Auto-Bid
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCancelAutoBid}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+
                   <div className="flex items-center justify-between text-xs text-slate-400 px-1">
                     <span>
                       Remaining Purse:{' '}
@@ -519,6 +638,35 @@ export default function AuctionRoomPage() {
                   : 'Organizer ke start karne par auction live ho jayega.'}
               </p>
             </div>
+          )}
+
+          {/* Next Player Preview Strip */}
+          {nextPreview && (
+            <div className="bg-[#0B0F19] text-white border border-slate-800 rounded-2xl px-4 py-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="text-[10px] font-extrabold uppercase tracking-widest px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-400 border border-amber-500/30">
+                  Up Next
+                </span>
+                <Avatar src={nextPreview.photo} name={nextPreview.name} size="sm" />
+                <div className="min-w-0">
+                  <p className="font-bold text-sm truncate">{nextPreview.name}</p>
+                  <p className="text-xs text-slate-400">
+                    {nextPreview.role} · Cat {nextPreview.category} · Base{' '}
+                    {formatMoney(nextPreview.basePrice || tournament.defaultBasePrice || 2000)}
+                  </p>
+                </div>
+              </div>
+              <ArrowRight className="w-4 h-4 text-slate-500 shrink-0" />
+            </div>
+          )}
+
+          {/* Captain Private Strategy & Dashboard */}
+          {isCaptain && myTeam && (
+            <TeamStrategyDrawer
+              tournamentId={effectiveTournamentId}
+              currentPlayer={player}
+              tournament={tournament}
+            />
           )}
 
           {/* Live Bid Feed */}
@@ -555,51 +703,99 @@ export default function AuctionRoomPage() {
           </div>
         </div>
 
-        {/* Teams Purse & Squad Sidebar */}
-        <aside className="lg:col-span-4 bg-[#0B0F19] text-white border border-slate-800 rounded-2xl p-5 space-y-3 h-fit">
-          <h3 className="text-xs font-extrabold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
-            <Wallet className="w-4 h-4" /> Teams Purse & Squad
-          </h3>
-          <div className="space-y-2.5">
-            {teams.map((t) => {
-              const isMe = myTeam && String(t._id || t.id) === String(myTeam._id || myTeam.id);
-              return (
-                <div
-                  key={t._id || t.id}
-                  className={`p-3 rounded-xl border flex items-center justify-between gap-2 ${
-                    isMe
-                      ? 'bg-amber-500/10 border-amber-500/50'
-                      : 'bg-slate-900 border-slate-800'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: t.color || '#f59e0b' }}
+        {/* Teams Purse, Squad & Live Leaderboard Sidebar */}
+        <aside className="lg:col-span-4 space-y-5">
+          <div className="bg-[#0B0F19] text-white border border-slate-800 rounded-2xl p-5 space-y-3">
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+              <Wallet className="w-4 h-4" /> Teams Purse & Squad
+            </h3>
+            <div className="space-y-2.5">
+              {teams.map((t) => {
+                const isMe = myTeam && String(t._id || t.id) === String(myTeam._id || myTeam.id);
+                return (
+                  <div
+                    key={t._id || t.id}
+                    className={`p-3 rounded-xl border flex items-center justify-between gap-2 ${
+                      isMe
+                        ? 'bg-amber-500/10 border-amber-500/50'
+                        : 'bg-slate-900 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Avatar
+                        src={t.logo}
+                        name={t.shortName || t.name}
+                        size="sm"
+                        color={t.color || '#f59e0b'}
                       />
-                      <p className="font-bold text-sm truncate">
-                        {t.name} {isMe ? '(You)' : ''}
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm truncate">
+                          {t.name} {isMe ? '(You)' : ''}
+                        </p>
+                        <p className="text-[11px] text-slate-400 flex items-center gap-1">
+                          <Users className="w-3 h-3" /> {t.playersBought}/{tournament.maxSquadSize}
+                          {tournament.overseasLimitEnabled ? ` · OS ${t.overseasCount || 0}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <p className="font-mono font-extrabold text-sm text-amber-400">
+                        {formatMoney(t.remainingPurse)}
+                      </p>
+                      <p className="text-[10px] text-slate-500 font-mono">
+                        Max: {formatMoney(t.maxAllowedBid)}
                       </p>
                     </div>
-                    <p className="text-[11px] text-slate-400 mt-0.5 flex items-center gap-1">
-                      <Users className="w-3 h-3" /> {t.playersBought}/{tournament.maxSquadSize}
-                    </p>
                   </div>
-                  <div className="text-right">
-                    <p className="font-mono font-extrabold text-sm text-amber-400">
-                      {formatMoney(t.remainingPurse)}
-                    </p>
-                    <p className="text-[10px] text-slate-500 font-mono">
-                      Max: {formatMoney(t.maxAllowedBid)}
-                    </p>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Live Leaderboard */}
+          <div className="bg-[#0B0F19] text-white border border-slate-800 rounded-2xl p-5 space-y-3">
+            <h3 className="text-xs font-extrabold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+              <Trophy className="w-4 h-4" /> Live Spend Leaderboard
+            </h3>
+            <div className="space-y-2 text-xs">
+              {leaderboardTeams.map((t, idx) => {
+                const spent = Math.max(0, Number(t.totalPurse) - Number(t.remainingPurse));
+                return (
+                  <div
+                    key={t._id || t.id}
+                    className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-900 border border-slate-800"
+                  >
+                    <span className="font-bold text-slate-200 truncate">
+                      #{idx + 1} {t.name}
+                    </span>
+                    <span className="font-mono font-extrabold text-amber-400">
+                      {formatMoney(spent)} ({t.playersBought})
+                    </span>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
           </div>
         </aside>
       </div>
+
+      {/* Mobile Sticky Thumb-Friendly Bid Button */}
+      {isCaptain && myTeam && (
+        <div className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-[#0B0F19]/95 backdrop-blur border-t border-slate-800 p-3">
+          <button
+            onClick={handlePlaceBid}
+            disabled={busy || !canBid}
+            className={`w-full py-3.5 px-5 rounded-2xl font-black text-base flex items-center justify-center gap-2 shadow-xl ${
+              canBid
+                ? 'bg-gradient-to-r from-amber-500 to-yellow-400 text-slate-950 active:scale-[0.98]'
+                : 'bg-slate-800 text-slate-400 border border-slate-700'
+            }`}
+          >
+            <Gavel className="w-5 h-5" />
+            {canBid ? `BID ${formatMoney(nextValidBid)}` : bidBlockReason || 'Unavailable'}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

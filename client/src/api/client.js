@@ -1,10 +1,13 @@
 import axios from 'axios';
+import { SERVER_URL, API_BASE } from '../config';
 
-export const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
-export const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || 'http://localhost:5000';
+export const API_URL = API_BASE;
+export const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL || SERVER_URL)
+  .trim()
+  .replace(/\/+$/, '');
 
 const api = axios.create({
-  baseURL: API_URL,
+  baseURL: API_BASE,
   timeout: 20000,
 });
 

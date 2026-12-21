@@ -33,6 +33,14 @@ const tournamentBodySchema = z.object({
   bidTimerSeconds: z.coerce.number().int().min(5).max(300).default(20),
   basePriceCategories: z.array(categorySchema).min(1).optional(),
   incrementSlabs: z.array(slabSchema).min(1).optional(),
+  defaultBasePrice: z.coerce.number().min(0).optional(),
+  overseasLimitEnabled: z.boolean().optional(),
+  maxOverseasPerTeam: z.coerce.number().int().min(0).max(25).optional(),
+  roleRequirementsEnabled: z.boolean().optional(),
+  roleRequirements: z.record(z.coerce.number().int().min(0)).optional(),
+  autoBidEnabled: z.boolean().optional(),
+  bidExtensionWindowSec: z.coerce.number().int().min(0).max(60).optional(),
+  bidExtensionAddSec: z.coerce.number().int().min(0).max(60).optional(),
   logo: z.string().optional(),
   isActive: z.boolean().optional(),
 });
@@ -45,8 +53,20 @@ function parseTournamentPayload(body) {
   if (typeof parsed.incrementSlabs === 'string') {
     parsed.incrementSlabs = JSON.parse(parsed.incrementSlabs);
   }
+  if (typeof parsed.roleRequirements === 'string') {
+    parsed.roleRequirements = JSON.parse(parsed.roleRequirements);
+  }
   if (typeof parsed.isActive === 'string') {
     parsed.isActive = parsed.isActive === 'true';
+  }
+  if (typeof parsed.overseasLimitEnabled === 'string') {
+    parsed.overseasLimitEnabled = parsed.overseasLimitEnabled === 'true';
+  }
+  if (typeof parsed.roleRequirementsEnabled === 'string') {
+    parsed.roleRequirementsEnabled = parsed.roleRequirementsEnabled === 'true';
+  }
+  if (typeof parsed.autoBidEnabled === 'string') {
+    parsed.autoBidEnabled = parsed.autoBidEnabled === 'true';
   }
   return tournamentBodySchema.parse(parsed);
 }
@@ -215,6 +235,14 @@ router.post(
     if (data.incrementSlabs) {
       insertRow.increment_slabs = data.incrementSlabs;
     }
+    if (data.defaultBasePrice !== undefined) insertRow.default_base_price = data.defaultBasePrice;
+    if (data.overseasLimitEnabled !== undefined) insertRow.overseas_limit_enabled = data.overseasLimitEnabled;
+    if (data.maxOverseasPerTeam !== undefined) insertRow.max_overseas_per_team = data.maxOverseasPerTeam;
+    if (data.roleRequirementsEnabled !== undefined) insertRow.role_requirements_enabled = data.roleRequirementsEnabled;
+    if (data.roleRequirements !== undefined) insertRow.role_requirements = data.roleRequirements;
+    if (data.autoBidEnabled !== undefined) insertRow.auto_bid_enabled = data.autoBidEnabled;
+    if (data.bidExtensionWindowSec !== undefined) insertRow.bid_extension_window_sec = data.bidExtensionWindowSec;
+    if (data.bidExtensionAddSec !== undefined) insertRow.bid_extension_add_sec = data.bidExtensionAddSec;
 
     const { data: created, error: createErr } = await supabase
       .from('tournaments')
@@ -289,6 +317,14 @@ router.put(
         price: Number(c.price),
       }));
     }
+    if (data.defaultBasePrice !== undefined) updates.default_base_price = data.defaultBasePrice;
+    if (data.overseasLimitEnabled !== undefined) updates.overseas_limit_enabled = data.overseasLimitEnabled;
+    if (data.maxOverseasPerTeam !== undefined) updates.max_overseas_per_team = data.maxOverseasPerTeam;
+    if (data.roleRequirementsEnabled !== undefined) updates.role_requirements_enabled = data.roleRequirementsEnabled;
+    if (data.roleRequirements !== undefined) updates.role_requirements = data.roleRequirements;
+    if (data.autoBidEnabled !== undefined) updates.auto_bid_enabled = data.autoBidEnabled;
+    if (data.bidExtensionWindowSec !== undefined) updates.bid_extension_window_sec = data.bidExtensionWindowSec;
+    if (data.bidExtensionAddSec !== undefined) updates.bid_extension_add_sec = data.bidExtensionAddSec;
     if (data.incrementSlabs) updates.increment_slabs = data.incrementSlabs;
 
     const { data: updated, error: updErr } = await supabase

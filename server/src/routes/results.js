@@ -1,4 +1,5 @@
 const express = require('express');
+const XLSX = require('xlsx');
 const {
   supabase,
   mapTeam,
@@ -102,6 +103,66 @@ router.get(
       player: mapPlayer(playerRow),
       bids: (bidRows || []).map(mapBid),
     });
+  })
+);
+
+// GET /api/results/export (public - downloadable Excel/CSV auction report)
+router.get(
+  '/export',
+  asyncHandler(async (req, res) => {
+    const tournament = await getActiveTournament(req.query.tournamentId);
+    const format = String(req.query.format || 'xlsx').toLowerCase();
+
+    const [teamsRes, playersRes] = await Promise.all([
+      supabase.from('teams').select('*').eq('tournament_id', tournament._id).order('name'),
+      supabase
+        .from('players')
+        .select('*, sold_to_team:teams!players_sold_to_team_id_fkey(id, name, short_name)')
+        .eq('tournament_id', tournament._id)
+        .order('status', { ascending: true })
+        .order('sold_price', { ascending: false }),
+    ]);
+    throwIfError(teamsRes.error);
+    throwIfError(playersRes.error);
+
+    const playerRows = (playersRes.data || []).map((p) => ({
+      Name: p.name,
+      Role: p.role,
+      Category: p.category,
+      Nationality: p.nationality || '-',
+      Status: p.status,
+      BasePrice: Number(p.base_price || 2000),
+      SoldPrice: p.sold_price != null ? Number(p.sold_price) : 0,
+      Team: p.sold_to_team?.name || '-',
+    }));
+
+    const teamRows = (teamsRes.data || []).map((t) => ({
+      Team: t.name,
+      ShortName: t.short_name,
+      TotalPurse: Number(t.total_purse),
+      RemainingPurse: Number(t.remaining_purse),
+      Spent: Number(t.total_purse) - Number(t.remaining_purse),
+      PlayersBought: Number(t.players_bought || 0),
+    }));
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(playerRows), 'Players');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(teamRows), 'Teams');
+
+    if (format === 'csv') {
+      const csv = XLSX.utils.sheet_to_csv(wb.Sheets.Players);
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename="auction-report-${tournament._id}.csv"`);
+      return res.send(csv);
+    }
+
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader('Content-Disposition', `attachment; filename="auction-report-${tournament._id}.xlsx"`);
+    res.send(buf);
   })
 );
 

@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { io } from 'socket.io-client';
-import { SOCKET_URL } from '../api/client';
+import { SERVER_URL } from '../config';
 import { useAuth } from './AuthContext';
 
 const SocketContext = createContext(null);
@@ -14,7 +14,7 @@ export function SocketProvider({ children }) {
 
   const socket = useMemo(
     () =>
-      io(SOCKET_URL, {
+      io(SERVER_URL, {
         autoConnect: true,
         reconnection: true,
         reconnectionDelay: 1000,

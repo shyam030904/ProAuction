@@ -18,6 +18,7 @@ const inviteRoutes = require('./routes/invites');
 const publicCaptainRoutes = require('./routes/publicCaptain');
 const publicPlayerRoutes = require('./routes/publicPlayer');
 const demoRoutes = require('./routes/demo');
+const strategyRoutes = require('./routes/strategy');
 
 const app = express();
 
@@ -28,7 +29,7 @@ app.use(
 );
 app.use(
   cors({
-    origin: env.clientUrl.split(',').map((s) => s.trim()),
+    origin: env.clientUrl.split(',').map((s) => s.trim().replace(/\/+$/, '')),
     credentials: true,
   })
 );
@@ -65,6 +66,7 @@ app.use('/api/invites', inviteRoutes);
 app.use('/api/public', publicCaptainRoutes);
 app.use('/api/public', publicPlayerRoutes);
 app.use('/api/demo', demoRoutes);
+app.use('/api/strategy', strategyRoutes);
 
 app.use(notFound);
 app.use(errorHandler);

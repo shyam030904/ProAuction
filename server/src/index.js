@@ -18,7 +18,7 @@ async function bootstrap() {
   const server = http.createServer(app);
   const io = new Server(server, {
     cors: {
-      origin: env.clientUrl.split(',').map((s) => s.trim()),
+      origin: env.clientUrl.split(',').map((s) => s.trim().replace(/\/+$/, '')),
       methods: ['GET', 'POST'],
       credentials: true,
     },

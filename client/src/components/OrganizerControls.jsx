@@ -10,7 +10,9 @@ import {
   StepForward,
   Flag,
   RefreshCw,
+  ClipboardList,
 } from 'lucide-react';
+import api from '../api/client';
 
 export default function OrganizerControls({
   state,
@@ -23,6 +25,21 @@ export default function OrganizerControls({
   const [orderMode, setOrderMode] = useState(state?.orderMode || 'category');
   const [selectedPlayerId, setSelectedPlayerId] = useState('');
   const [revertPlayerId, setRevertPlayerId] = useState('');
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [showAudit, setShowAudit] = useState(false);
+
+  const loadAuditLog = async () => {
+    if (!state?.tournamentId) return;
+    try {
+      const { data } = await api.get('/auction/audit-log', {
+        params: { tournamentId: state.tournamentId },
+      });
+      setAuditLogs(data.logs || []);
+      setShowAudit((v) => !v);
+    } catch {
+      setShowAudit((v) => !v);
+    }
+  };
 
   const status = state?.status || 'not_started';
   const hasPlayer = Boolean(state?.currentPlayer);
@@ -192,8 +209,35 @@ export default function OrganizerControls({
           >
             <RefreshCw className="w-3.5 h-3.5" /> Revert
           </button>
+          <button
+            type="button"
+            onClick={loadAuditLog}
+            className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-bold text-xs transition"
+          >
+            <ClipboardList className="w-3.5 h-3.5 text-amber-400" /> Audit
+          </button>
         </div>
       </div>
+
+      {showAudit && (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 space-y-1.5 max-h-48 overflow-y-auto text-xs">
+          <p className="text-[11px] font-bold uppercase text-amber-400">Audit Log</p>
+          {auditLogs.length === 0 ? (
+            <p className="text-slate-500">No audit entries yet.</p>
+          ) : (
+            auditLogs.map((log) => (
+              <div key={log.id} className="flex items-center justify-between text-slate-300 border-b border-slate-800/70 pb-1">
+                <span>
+                  <strong className="text-white">{log.action}</strong> by {log.actor_name}
+                </span>
+                <span className="text-slate-500 text-[10px]">
+                  {new Date(log.created_at).toLocaleTimeString()}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      )}
     </div>
   );
 }
